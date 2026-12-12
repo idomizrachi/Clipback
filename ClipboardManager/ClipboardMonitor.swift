@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import Darwin
 
 protocol ClipboardSource {
     var changeCount: Int { get }
@@ -93,6 +94,15 @@ final class ClipboardMonitor: ObservableObject {
                     representations[type] = data
                 }
             }
+            // Finder supplies the icon as a companion to the file URL on the same item.
+            let fileIconType = "com.apple.icns"
+            if representations[NSPasteboard.PasteboardType.fileURL.rawValue] != nil,
+               itemTypes.contains(fileIconType) {
+                guard !pauseIfDenied(), source.changeCount == revision else { return nil }
+                if let data = source.data(forType: fileIconType, at: index), !data.isEmpty {
+                    representations[fileIconType] = data
+                }
+            }
             if !representations.isEmpty {
                 items.append(representations)
             }
@@ -102,6 +112,15 @@ final class ClipboardMonitor: ObservableObject {
 }
 
 final class GeneralClipboardSource: ClipboardSource {
+    private static let fileURLType = NSPasteboard.PasteboardType.fileURL
+
+    private static func pathBasedFileURLData(_ data: Data) -> Data {
+        guard let string = String(data: data, encoding: .utf8),
+              let reference = NSURL(string: string), reference.isFileReferenceURL(),
+              let pathURL = reference.filePathURL else { return data }
+        return Data(pathURL.absoluteString.utf8)
+    }
+
     private let pasteboard: NSPasteboard
     private var sampledItems: [NSPasteboardItem] = []
 
@@ -131,21 +150,47 @@ final class GeneralClipboardSource: ClipboardSource {
 
     func data(forType type: String, at index: Int) -> Data? {
         guard sampledItems.indices.contains(index) else { return nil }
-        return sampledItems[index].data(forType: NSPasteboard.PasteboardType(type))
+        let pasteboardType = NSPasteboard.PasteboardType(type)
+        guard let data = sampledItems[index].data(forType: pasteboardType) else { return nil }
+        return pasteboardType == Self.fileURLType ? Self.pathBasedFileURLData(data) : data
     }
 
     func write(_ snapshot: ClipboardSnapshot) -> Int? {
         guard !snapshot.items.isEmpty else { return nil }
+        let initialRevision = pasteboard.changeCount
         var items: [NSPasteboardItem] = []
         for representations in snapshot.items {
             guard !representations.isEmpty else { return nil }
             let item = NSPasteboardItem()
-            for (type, data) in representations {
+            // Register the file representation before text fallbacks. Older
+            // snapshots may still contain a Finder file reference URL.
+            let fileURLKey = Self.fileURLType.rawValue
+            if let data = representations[fileURLKey] {
+                let pathData = Self.pathBasedFileURLData(data)
+                guard Self.canOpenFile(at: pathData),
+                      item.setData(pathData, forType: Self.fileURLType) else { return nil }
+            }
+            for (type, data) in representations where type != fileURLKey {
                 guard item.setData(data, forType: NSPasteboard.PasteboardType(type)) else { return nil }
             }
             items.append(item)
         }
+        guard pasteboard.changeCount == initialRevision else { return nil }
         let revision = pasteboard.clearContents()
         return pasteboard.writeObjects(items) ? revision : nil
+    }
+
+    private static func canOpenFile(at data: Data) -> Bool {
+        guard let string = String(data: data, encoding: .utf8),
+              let url = URL(string: string), url.isFileURL else { return false }
+
+        // A direct open can trigger macOS folder consent before the pasteboard needs a file-access extension.
+        let descriptor = url.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return Int32(-1) }
+            return Darwin.open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        }
+        guard descriptor >= 0 else { return false }
+        Darwin.close(descriptor)
+        return true
     }
 }
